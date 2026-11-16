@@ -1,7 +1,7 @@
 """Which project a session belongs to, and where it came from (docs/pillars/usage.md, "Attribution").
 
 The project is the first rule that applies: the job tag little-workshop put on a run it started; the
-registered checkout that contains the working directory (the longest one, with git worktrees traced
+project whose own hooks tagged the session (opt-in collection); the registered checkout that contains the working directory (the longest one, with git worktrees traced
 back to their repository); the repository telemetry names; the workspace folder that holds several
 checkouts; otherwise `unattributed`."""
 
@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+
+from common.windows import to_wsl_path
 
 UNATTRIBUTED = "unattributed"
 ORIGIN_INTERACTIVE, ORIGIN_JOB, ORIGIN_QUERY = "interactive", "job", "query"
@@ -57,7 +59,10 @@ def project_of(session: dict, projects: list[dict]) -> str:
     names = {project["name"] for project in projects}
     if session.get("tag_project"):
         return session["tag_project"]
-    cwd = Path(session["cwd"]) if session.get("cwd") else None
+    if session.get("tune_project"):
+        return session["tune_project"]
+    # A Windows-native session reports `C:\\...`; the registry holds the checkout as `/mnt/c/...`.
+    cwd = Path(to_wsl_path(session["cwd"])) if session.get("cwd") else None
     if cwd is not None:
         checkouts = sorted(((Path(p["path"]).resolve(), p["name"]) for p in projects), key=lambda item: -len(str(item[0])))
         for candidate in (cwd, worktree_repository(cwd)):

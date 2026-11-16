@@ -29,6 +29,13 @@ DEFAULTS = {
     "plan_pressure_hold_percent": 80,
     # Where a browser reaches the Dashboard: the status mod's links open its pages here (REQ-000000414).
     "dashboard_url": "http://localhost:8790",
+    # Opt-in collection (docs/pillars/usage.md, "Opt-in collection"). None keeps every session. A list keeps only
+    # the sessions a hook of one of these projects tagged (the `x-claude-tune` header) or a run of one of them
+    # tagged (`lws.project`); any other session first seen on or after `opt_in_since` is removed once it has been
+    # quiet for `opt_in_grace_minutes`. Sessions from before `opt_in_since` stay. claude-tune writes these keys.
+    "opt_in_projects": None,
+    "opt_in_since": None,
+    "opt_in_grace_minutes": 30,
 }
 MIN_RETENTION_DAYS = 35
 

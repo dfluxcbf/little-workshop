@@ -13,9 +13,9 @@ they stand for plan usage and are never money spent.
 |---|---|---|
 | Run result (S1) | Agentic Development's `claude_usage` rows, read every ten minutes (`GET /v1/usage?since=`) | exact totals per run, query and headless doc update; kept in `run_usage` |
 | OpenTelemetry (S2) | `POST /v1/logs` (OTLP http/json) | one `requests` row per `api_request` event, one `tool_calls` row per `tool_result` event |
-| Claude hooks (S3) | `POST /v1/hooks/<event>` | the session's working directory, transcript path, end reason; compaction events |
+| Claude hooks (S3) | `POST /v1/hooks/<event>` | the session's working directory, transcript path, end reason; compaction events; the opted-in project its own hooks name (`x-claude-tune` header) |
 | Statusline (S4) | `POST /v1/statusline` | the plan's 5-hour and 7-day usage (`plan_pressure`) |
-| Transcripts (S5) | `usage.ingest_transcripts`, and a session-end hook for that session's files | requests and tool calls of sessions telemetry missed; the 1-hour share of a cache write; each subagent's transcript (`<session>/subagents/agent-*.jsonl`) as a thread of its own (`requests.agent_name`) |
+| Transcripts (S5) | `usage.ingest_transcripts`, and a session-end or stop hook for that session's files | requests and tool calls of sessions telemetry missed; the 1-hour share of a cache write; each subagent's transcript (`<session>/subagents/agent-*.jsonl`) as a thread of its own (`requests.agent_name`) |
 
 The sources overlap on purpose. A request is keyed by its API request id, a tool call by its tool-use id and a
 session by its session id, so storing something twice updates the row and counts nothing twice; a later source
@@ -68,7 +68,7 @@ proxies, and the transcript backfill still covers every session.
 |---|---|---|
 | User | `~/.claude/settings.json` | `usage.configure_claude` (`usage/profile.py`) |
 | Launch | the environment of each Claude little-workshop starts | Agentic Development, from `GET /v1/config` (`agent/usage_client.py`) |
-| Pillar | `<config>/usage/config.json` (`intake_port`, `retention_days`, `plan_pressure_hold_percent`, `dashboard_url`), `pricing.json` | the owner |
+| Pillar | `<config>/usage/config.json` (`intake_port`, `retention_days`, `plan_pressure_hold_percent`, `dashboard_url`, `opt_in_projects`, `opt_in_since`, `opt_in_grace_minutes`), `pricing.json` | the owner; the `opt_in_*` keys by claude-tune |
 
 - **User profile**: the telemetry environment (`CLAUDE_CODE_ENABLE_TELEMETRY=1`, the `OTEL_*` exporter
   variables for http/json to the intake, `OTEL_LOG_TOOL_DETAILS=1`), the four session hooks, a generated
@@ -103,15 +103,44 @@ proxies, and the transcript backfill still covers every session.
 Each session gets a project, the first rule that applies (`usage/attribution.py`):
 
 1. the `lws.project` tag of a run little-workshop started;
-2. the registered checkout containing its working directory (the longest wins; a git worktree elsewhere is
+2. the project whose own hooks tagged the session (`x-claude-tune`, see "Opt-in collection");
+3. the registered checkout containing its working directory (the longest wins; a git worktree elsewhere is
    traced through its `.git` file to its repository);
-3. the registered project whose repository telemetry names;
-4. the workspace: a folder holding at least two checkouts, named by the folder (`little-projects`);
-5. `unattributed`.
+4. the registered project whose repository telemetry names;
+5. the workspace: a folder holding at least two checkouts, named by the folder (`little-projects`);
+6. `unattributed`.
+
+A Windows-native session reports its directory as `C:\...`; it is compared as `/mnt/c/...`, the form the registry
+holds.
 
 Its origin is `job`, `query` (`agent.query`) or `interactive`; a request made by a subagent is rolled up under
 `subagent`. Attribution is recomputed on every rollup, so a session seen first by telemetry gets its project
 once a hook or its transcript supplies the directory.
+
+## Opt-in collection (2026-11-16)
+
+Claude Code (2.1.325) takes the exporter switch and endpoint only from user, flag or managed settings, never
+from a project's, so every session on a machine exports. A project opts in instead with hooks of its own:
+claude-tune writes `SessionStart`, `Stop` and `SessionEnd` hooks into the project's `.claude/settings.local.json`,
+each carrying the header `x-claude-tune: <project>`. The project is not set through `OTEL_RESOURCE_ATTRIBUTES`:
+a project's value replaces the whole variable, so the `lws.*` tags of a run started in that checkout would be
+lost.
+
+With `opt_in_projects` set to a list in the pillar's configuration (REQ-000000727 – REQ-000000730):
+
+- a session is **kept** when a hook named one of the projects (`sessions.tune_project`), when a run of one of them
+  tagged it (`lws.project`), or when it was first seen before `opt_in_since`;
+- every rollup removes any other session, with its requests, tool calls and events, once it has been quiet for
+  `opt_in_grace_minutes` (30): the delay lets a hook that comes after the first telemetry still tag it;
+- only a kept session's transcript is read, at its end and at most every five minutes on `Stop` (a Windows app
+  closed without a clean end may never send `SessionEnd`); `usage.ingest_transcripts` reads only the kept
+  sessions' transcripts, wherever their hooks said they are, instead of the whole projects folder;
+- run results of other projects are not stored;
+- a transcript path or directory a Windows-native session reports (`C:\...`) is read through `/mnt/c`.
+
+Without the key (`null`, the default) every session is kept, as before; without `opt_in_since` nothing is
+removed. The user profile's own start and end hooks stay, for compaction events: the same start or end hook
+from both settings files within a minute is one event.
 
 ## Store
 

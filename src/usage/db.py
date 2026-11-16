@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     transcript_path TEXT,
     repository TEXT,
     tag_project TEXT,
+    tune_project TEXT,
     job_id TEXT,
     job_type TEXT,
     run_id TEXT,
@@ -208,14 +209,15 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
-SESSION_FIELDS = ("entrypoint", "cwd", "transcript_path", "repository", "tag_project", "job_id", "job_type", "run_id",
+SESSION_FIELDS = ("entrypoint", "cwd", "transcript_path", "repository", "tag_project", "tune_project", "job_id", "job_type", "run_id",
                   "model", "cc_version", "end_reason")
 
 
 # Columns added after a store was first created: (table, column, type).
 ADDED_COLUMNS = (("tool_calls", "outcome", "TEXT"), ("tool_calls", "exit_code", "INTEGER"),
                  ("tool_calls", "tests_passed", "INTEGER"), ("tool_calls", "tests_failed", "INTEGER"),
-                 ("requests", "thinking_tokens", "INTEGER"), ("requests", "thinking_ms", "INTEGER"), ("requests", "effort", "TEXT"))
+                 ("requests", "thinking_tokens", "INTEGER"), ("requests", "thinking_ms", "INTEGER"), ("requests", "effort", "TEXT"),
+                 ("sessions", "tune_project", "TEXT"))
 
 
 def connect(path: Path) -> sqlite3.Connection:
@@ -400,6 +402,15 @@ def purge_project(conn: sqlite3.Connection, project: str) -> int:
     conn.execute("DELETE FROM experiments WHERE project = ?", (project,))
     conn.commit()
     return len(sessions)
+
+
+def purge_sessions(conn: sqlite3.Connection, session_ids: list[str]) -> int:
+    """Remove sessions and every row that hangs off them (opt-in collection); the caller commits."""
+    for session_id in session_ids:
+        for table in ("requests", "tool_calls", "session_events", "transcript_events"):
+            conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
+        conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+    return len(session_ids)
 
 
 def prune_detail(conn: sqlite3.Connection, before_day: str) -> dict:

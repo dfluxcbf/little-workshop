@@ -219,7 +219,7 @@ def test_a_session_end_hook_backfills_that_sessions_transcript(client, conn, tmp
     assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
 
 
-# --- REQ-000000327: Each session is attributed to a project and an origin ---
+# --- REQ-000000730: Each session is attributed to a project and an origin, the opted-in project's own tag included ---
 
 
 def test_the_job_tag_wins_then_the_longest_checkout_then_the_repository_then_the_workspace(checkouts, tmp_path):
@@ -251,6 +251,14 @@ def test_tagged_telemetry_is_attributed_exactly(client, conn):
     client.post("/v1/logs", json=otlp(api_request(), resource={"lws.project": "little-meals", "lws.job": "j1", "lws.job_type": "agent.run_task", "lws.run": "r1"}))
     session = db.get_session(conn, SESSION)
     assert (session["project"], session["origin"], session["job_id"], session["run_id"]) == ("little-meals", "job", "j1", "r1")
+
+
+def test_a_projects_own_hook_tag_comes_after_the_job_tag_and_a_windows_directory_finds_its_checkout(checkouts, tmp_path):
+    meals = checkouts[1]["path"]
+    assert attribution.project_of({"tune_project": "little-meals", "cwd": "/tmp/unrelated"}, checkouts) == "little-meals"
+    assert attribution.project_of({"tag_project": "little-home", "tune_project": "little-meals"}, checkouts) == "little-home"
+    windows_checkouts = [{"name": "little-render", "path": "/mnt/c/little-projects/little-render", "repo_url": None}]
+    assert attribution.project_of({"cwd": "C:\\little-projects\\little-render\\src"}, windows_checkouts) == "little-render"
 
 
 # --- REQ-000000328: Requests are compiled into per-day rollups, metrics and weeks ---
@@ -597,3 +605,128 @@ def test_the_summary_endpoint_answers_for_a_week_a_project_and_an_origin(client)
     assert client.get("/v1/summary", params={"origin": "job"}).json()["total"]["requests"] == 1
     today = db.local_day(NOW.isoformat())
     assert client.get("/v1/days", params={"start": today, "end": today}).json()[0]["requests"] == 1
+
+
+# --- REQ-000000727: Opt-in collection keeps only the sessions of the projects that opted in ---
+
+
+def _opt_in(paths, projects, since, grace=30):
+    config = proxy.load_config(paths)
+    config.update(opt_in_projects=projects, opt_in_since=since, opt_in_grace_minutes=grace)
+    proxy.save_config(paths, config)
+
+
+def _ids(conn) -> set[str]:
+    return {row["id"] for row in conn.execute("SELECT id FROM sessions")}
+
+
+def test_opt_in_removes_quiet_untagged_sessions_and_keeps_tagged_ones_and_history(client, conn, paths):
+    old = (NOW - timedelta(days=3)).isoformat()
+    db.upsert_session(conn, "history", seen=old)  # before the opt-in: stays
+    conn.commit()
+    _opt_in(paths, ["little-meals"], (NOW - timedelta(days=1)).isoformat(), grace=0)
+    client.post("/v1/logs", json=otlp(api_request("r1", session="untagged")))
+    client.post("/v1/logs", json=otlp(api_request("r2", session="job-in"), resource={"lws.project": "little-meals"}))
+    client.post("/v1/logs", json=otlp(api_request("r3", session="job-out"), resource={"lws.project": "little-home"}))
+    client.post("/v1/logs", json=otlp(api_request("r4", session="hooked")))
+    client.post("/v1/hooks/SessionStart", json={"session_id": "hooked", "cwd": "/x", "source": "startup"},
+                headers={"x-claude-tune": "little-meals"})
+    client.tick()
+    assert _ids(conn) == {"history", "job-in", "hooked"}
+    assert {row["request_id"] for row in conn.execute("SELECT request_id FROM requests")} == {"r2", "r4"}
+    assert db.get_session(conn, "hooked")["project"] == "little-meals"
+
+
+def test_an_untagged_session_waits_out_the_grace_period(client, conn, paths):
+    _opt_in(paths, ["little-meals"], (NOW - timedelta(days=1)).isoformat(), grace=30)
+    client.post("/v1/logs", json=otlp(api_request("r1", session="fresh")))
+    client.tick()
+    assert "fresh" in _ids(conn)  # a hook may still tag it
+
+
+def test_without_opt_in_or_without_a_start_date_nothing_is_removed(client, conn, paths):
+    client.post("/v1/logs", json=otlp(api_request("r1", session="a")))
+    client.tick()
+    assert "a" in _ids(conn)
+    _opt_in(paths, ["little-meals"], None, grace=0)
+    client.tick()
+    assert "a" in _ids(conn)
+
+
+def test_opt_in_skips_run_results_of_other_projects(conn, paths, checkouts, tmp_path):
+    rows = [{"id": "u1", "kind": "run", "project_id": "little-meals", "created_at": NOW.isoformat()},
+            {"id": "u2", "kind": "run", "project_id": "little-home", "created_at": NOW.isoformat()}]
+    app = build_app(conn, paths, runner=FakeRunner(), projects=lambda: checkouts, agent_usage=lambda since: rows,
+                    transcripts_root=tmp_path / "none", settings_path=tmp_path / "s.json")
+    _opt_in(paths, ["little-meals"], (NOW - timedelta(days=1)).isoformat())
+    app.state.tick()
+    assert {row["id"] for row in conn.execute("SELECT id FROM run_usage")} == {"u1"}
+
+
+# --- REQ-000000728: A project's own hooks tag its sessions, also on Windows ---
+
+
+def _wait_for_mark(conn, path: Path) -> None:
+    for _ in range(200):  # the read runs beside the hook's answer; its file mark is the last thing it writes
+        if db.get_meta(conn, f"transcript:{path}"):
+            return
+        time.sleep(0.02)
+
+
+def test_the_tune_header_tags_the_session(client, conn):
+    client.post("/v1/hooks/Stop", json={"session_id": SESSION, "cwd": "/x"}, headers={"x-claude-tune": "little-meals"})
+    session = db.get_session(conn, SESSION)
+    assert session["tune_project"] == "little-meals" and session["project"] == "little-meals"
+
+
+def test_a_stop_hook_reads_the_transcript_at_most_every_few_minutes(client, conn, tmp_path, monkeypatch):
+    reads = []
+    path = tmp_path / "t" / "sess-t.jsonl"
+    _transcript(path, cwd="/work/x")
+    monkeypatch.setattr(transcripts, "subagent_files", lambda p: reads.append(p) or [])
+    for _ in range(3):
+        client.post("/v1/hooks/Stop", json={"session_id": "sess-t", "cwd": "/work/x", "transcript_path": str(path)})
+    _wait_for_mark(conn, path)
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
+    assert len(reads) == 1
+
+
+def test_a_windows_transcript_path_is_read_through_the_drive_mount(client, conn, tmp_path, monkeypatch):
+    path = tmp_path / "c" / "Users" / "me" / "sess-t.jsonl"
+    _transcript(path, cwd="C:\\work")
+    monkeypatch.setattr("usage.app.to_wsl_path", lambda value: str(path) if value.startswith("C:") else value)
+    client.post("/v1/hooks/SessionEnd", json={"session_id": "sess-t", "transcript_path": "C:\\Users\\me\\sess-t.jsonl", "reason": "other"})
+    _wait_for_mark(conn, path)
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
+
+
+def test_the_same_start_hook_from_two_settings_files_is_one_event(client, conn):
+    body = {"session_id": SESSION, "cwd": "/x", "source": "startup"}
+    client.post("/v1/hooks/SessionStart", json=body)
+    client.post("/v1/hooks/SessionStart", json=body, headers={"x-claude-tune": "little-meals"})
+    assert conn.execute("SELECT COUNT(*) FROM session_events WHERE name = 'SessionStart'").fetchone()[0] == 1
+    assert db.get_session(conn, SESSION)["tune_project"] == "little-meals"
+
+
+def test_under_opt_in_an_ending_session_of_another_project_is_not_read(client, conn, paths, tmp_path):
+    _opt_in(paths, ["little-meals"], (NOW - timedelta(days=1)).isoformat())
+    path = tmp_path / "t" / "sess-t.jsonl"
+    _transcript(path, cwd="/work/x")
+    client.post("/v1/hooks/SessionEnd", json={"session_id": "sess-t", "transcript_path": str(path), "reason": "other"})
+    time.sleep(0.3)
+    assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 0
+
+
+# --- REQ-000000729: Under opt-in collection the backfill reads only the kept sessions' transcripts ---
+
+
+def test_under_opt_in_the_backfill_reads_only_tagged_sessions_transcripts(client, conn, paths, tmp_path):
+    root = tmp_path / "claude-projects"
+    _transcript(root / "-work" / "sess-t.jsonl", cwd="/work/x", request_id="req_kept")
+    _transcript(root / "-work" / "sess-other.jsonl", cwd="/work/y", request_id="req_other")
+    _opt_in(paths, ["little-meals"], (NOW - timedelta(days=1)).isoformat())
+    client.post("/v1/hooks/SessionStart", json={"session_id": "sess-t", "transcript_path": str(root / "-work" / "sess-t.jsonl")},
+                headers={"x-claude-tune": "little-meals"})
+    result = client.post("/v1/jobs/usage.ingest_transcripts", json={"job_id": "j"}).json()["result"]
+    assert result["files"] == 1
+    assert {row["request_id"] for row in conn.execute("SELECT request_id FROM requests")} == {"req_kept"}

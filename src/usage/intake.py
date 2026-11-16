@@ -104,15 +104,19 @@ def parse_logs(payload: dict) -> dict:
     return {"sessions": list(sessions.values()), "requests": requests, "tool_calls": tool_calls, "events": events}
 
 
-HOOK_EVENTS = ("SessionStart", "SessionEnd", "PreCompact", "PostCompact")
+HOOK_EVENTS = ("SessionStart", "SessionEnd", "Stop", "PreCompact", "PostCompact")
+# The header a project's own session hooks carry (claude-tune's telemetry layer): the project that opted in.
+TUNE_HEADER = "x-claude-tune"
 
 
-def parse_hook(event: str, body: dict, *, now: str) -> dict | None:
-    """A hook post as {"session": {...}, "event": {...}}, or None when it names no session."""
+def parse_hook(event: str, body: dict, *, now: str, tune_project: str | None = None) -> dict | None:
+    """A hook post as {"session": {...}, "event": {...}}, or None when it names no session. `tune_project` is
+    the `x-claude-tune` header's value, when the hook carried it."""
     session_id = (body or {}).get("session_id")
     if not session_id or event not in HOOK_EVENTS:
         return None
-    session = {"id": session_id, "seen": now, "cwd": body.get("cwd"), "transcript_path": body.get("transcript_path")}
+    session = {"id": session_id, "seen": now, "cwd": body.get("cwd"), "transcript_path": body.get("transcript_path"),
+               "tune_project": (tune_project or "").strip() or None}
     if event == "SessionEnd":
         session["end_reason"] = body.get("reason")
     data = {key: body[key] for key in ("source", "reason", "trigger", "context_tokens", "prompt_cache_likely_expired",

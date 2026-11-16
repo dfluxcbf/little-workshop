@@ -26,6 +26,7 @@ from common.paths import Paths
 from common.pillar_socket import resolve_pillar_socket
 from common.shell import CommandRunner, DEFAULT_RUNNER
 from common.uds_client import client_for_socket
+from common.windows import to_wsl_path
 from usage import (attribution, counterfactual, db, detectors, doctor, explorer, intake, mining, optimize, outcomes, plugins, pricing, profile, proxy,
                    rollup, skill_draft, transcripts)
 
@@ -37,6 +38,10 @@ ANALYSIS_DAYS = 14  # the period the detectors look at
 EXPERIMENT_DAYS = 7  # an experiment compares this many days before a change with as many after
 EXPERIMENT_SETTLE_DAYS = 14  # measured on its own this long after it began: a week to land, a week to measure
 PROJECTS_CACHE_SECONDS = 60.0
+# A Stop hook comes at the end of every turn: its session's transcript is read again at most this often.
+STOP_INGEST_SECONDS = 300.0
+# The same start or end hook from the user's settings and from the project's own settings, this close: one event.
+DUPLICATE_HOOK_SECONDS = 60.0
 AGENT_CURSOR = "agent_usage_since"
 METHOD_KEY = "estimate_method"
 
@@ -109,6 +114,15 @@ def create_orchestration_job(paths: Paths, template: dict) -> dict:
         raise RuntimeError(f"Orchestration did not take the job: {exc}") from exc
 
 
+def _iso(value: str) -> datetime:
+    """An ISO time as an aware datetime; an empty or unreadable one is the distant past."""
+    try:
+        moment = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
 def build_app(
     conn: sqlite3.Connection, paths: Paths, *, runner: CommandRunner = DEFAULT_RUNNER,
     create_job: Callable[[dict], dict] | None = None, emit: Callable[[str, str | None, dict], object] | None = None,
@@ -136,6 +150,37 @@ def build_app(
 
     def body_reason(parsed: dict) -> str | None:
         return parsed["session"].get("end_reason")
+
+    # -- opt-in collection (docs/pillars/usage.md, "Opt-in collection") ---------------
+
+    def opt_in() -> dict | None:
+        """{"projects": set, "since": iso, "grace": timedelta} when only opted-in projects are kept, else None."""
+        config = proxy.load_config(paths)
+        chosen = config.get("opt_in_projects")
+        if not isinstance(chosen, list):
+            return None
+        return {"projects": {str(name) for name in chosen}, "since": str(config.get("opt_in_since") or ""),
+                "grace": timedelta(minutes=float(config.get("opt_in_grace_minutes") or 0))}
+
+    def kept(session: dict | None, rule: dict | None) -> bool:
+        """Whether opt-in collection keeps a stored session: tagged by an opted-in project, or older than the opt-in."""
+        if rule is None:
+            return True
+        if session is None:
+            return False
+        if session.get("tune_project") in rule["projects"] or session.get("tag_project") in rule["projects"]:
+            return True
+        # Without a start date nothing counts as new, so nothing is removed: history is never purged by accident.
+        return not rule["since"] or (bool(session.get("first_seen")) and _iso(session["first_seen"]) < _iso(rule["since"]))
+
+    def purge_opted_out(rule: dict | None, now: datetime | None = None) -> int:
+        """Remove the sessions opt-in collection does not keep, once quiet for the grace period. Call with `lock` held."""
+        if rule is None:
+            return 0
+        quiet_before = (now or datetime.now(timezone.utc)) - rule["grace"]
+        doomed = [row["id"] for row in conn.execute("SELECT * FROM sessions")
+                  if not kept(dict(row), rule) and row["last_seen"] and _iso(row["last_seen"]) <= quiet_before]
+        return db.purge_sessions(conn, doomed)
 
     def prices() -> dict:
         return pricing.load_prices(paths.pillar_config_dir(proxy.PILLAR))
@@ -200,22 +245,44 @@ def build_app(
         await request.body()
         return {}
 
+    last_stop_ingest: dict[str, float] = {}
+
+    def is_duplicate(session_id: str, name: str, data: dict, ts: str) -> bool:
+        """The same start or end hook already came for this session moments ago (user and project settings both
+        post it). Call with `lock` held."""
+        if name not in ("SessionStart", "SessionEnd"):
+            return False
+        since = (_iso(ts) - timedelta(seconds=DUPLICATE_HOOK_SECONDS)).isoformat()
+        row = conn.execute("SELECT 1 FROM session_events WHERE session_id = ? AND name = ? AND data_json = ? AND ts >= ?",
+                           (session_id, name, json.dumps(data), since)).fetchone()
+        return row is not None
+
     @app.post("/v1/hooks/{event}")
     async def hook(event: str, request: Request) -> dict:
-        parsed = intake.parse_hook(event, await _json(request), now=db.now_iso())
+        parsed = intake.parse_hook(event, await _json(request), now=db.now_iso(), tune_project=request.headers.get(intake.TUNE_HEADER))
         if parsed is None:
             return {}
         store({"sessions": [parsed["session"]]})
+        session_id = parsed["event"]["session_id"]
         with lock:
-            db.add_session_event(conn, parsed["event"]["session_id"], parsed["event"]["ts"], event, parsed["event"]["data"])
+            if not is_duplicate(session_id, event, parsed["event"]["data"], parsed["event"]["ts"]):
+                db.add_session_event(conn, session_id, parsed["event"]["ts"], event, parsed["event"]["data"])
             conn.commit()
+            session = db.get_session(conn, session_id) or {}
         path = parsed["session"].get("transcript_path")
+        # A Windows-native session names its transcript `C:\\Users\\...`; read it through /mnt/c.
+        local = Path(to_wsl_path(path)) if path else None
+        wanted = local is not None and kept(session, opt_in())
+        if event == "Stop" and wanted:
+            now = time.monotonic()
+            if now - last_stop_ingest.get(session_id, -STOP_INGEST_SECONDS) >= STOP_INGEST_SECONDS:
+                last_stop_ingest[session_id] = now
+                threading.Thread(target=ingest_session, args=(local,), daemon=True).start()
         if event == "SessionEnd":
-            if path:
-                threading.Thread(target=ingest_session, args=(Path(path),), daemon=True).start()
-            with lock:
-                session = db.get_session(conn, parsed["session"]["id"]) or {}
-            emit("claude.session_ended", session.get("project"), {"session_id": parsed["session"]["id"], "reason": body_reason(parsed)})
+            last_stop_ingest.pop(session_id, None)
+            if wanted:
+                threading.Thread(target=ingest_session, args=(local,), daemon=True).start()
+            emit("claude.session_ended", session.get("project"), {"session_id": session_id, "reason": body_reason(parsed)})
         return {}
 
     @app.post("/v1/statusline")
@@ -257,10 +324,25 @@ def build_app(
         for subagent in transcripts.subagent_files(path):
             ingest_file(subagent)
 
+    def backfill_files() -> list[Path]:
+        """Every transcript under the Claude projects folder; under opt-in collection, only the kept sessions'
+        own (from either side, wherever their hooks said they are) and their subagents'."""
+        rule = opt_in()
+        if rule is None:
+            return transcripts.transcript_files(transcripts_root or transcripts.DEFAULT_ROOT)
+        with lock:
+            rows = [dict(row) for row in conn.execute("SELECT * FROM sessions WHERE transcript_path IS NOT NULL AND transcript_path != ''")]
+        files: list[Path] = []
+        for session in rows:
+            if (session.get("tune_project") in rule["projects"] or session.get("tag_project") in rule["projects"]):
+                path = Path(to_wsl_path(session["transcript_path"]))
+                if path.is_file():
+                    files += [path, *transcripts.subagent_files(path)]
+        return sorted(set(files))
+
     def ingest_transcripts() -> dict:
-        root = transcripts_root or transcripts.DEFAULT_ROOT
         totals = {"files": 0, "files_read": 0, "requests": 0, "tool_calls": 0, "skipped_lines": 0}
-        for path in transcripts.transcript_files(root):
+        for path in backfill_files():
             result = ingest_file(path)
             totals["files"] += 1
             totals["files_read"] += int(result["read"])
@@ -276,8 +358,12 @@ def build_app(
         if not rows:
             return 0
         added = 0
+        rule = opt_in()
         with lock:
             for row in rows:
+                if rule is not None and (row.get("project_id") or row.get("project")) not in rule["projects"] \
+                        and _iso(row.get("created_at") or "") >= _iso(rule["since"]):
+                    continue
                 added += db.add_run_usage(conn, row)
             db.set_meta(conn, AGENT_CURSOR, max(row.get("created_at") or "" for row in rows) or (since or ""))
             conn.commit()
@@ -288,11 +374,12 @@ def build_app(
     def do_rollup() -> dict:
         last_rollup["at"] = time.monotonic()
         with lock:
+            opted_out = purge_opted_out(opt_in())
             attribute(row["id"] for row in conn.execute("SELECT id FROM sessions").fetchall())
             days = rollup.rebuild(conn, prices(), polls=detectors.poll_request_ids(conn))
             cutoff = (date.today() - timedelta(days=proxy.load_config(paths)["retention_days"])).isoformat()
             pruned = db.prune_detail(conn, cutoff)
-        return {"days": days, "pruned": pruned}
+        return {"days": days, "pruned": pruned, "opted_out_sessions": opted_out}
 
     def note_outcomes() -> int:
         names = [project["name"] for project in known_projects()]
