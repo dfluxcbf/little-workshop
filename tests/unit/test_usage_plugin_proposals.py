@@ -13,6 +13,8 @@ from registry import claude_templates
 from usage import db, mining, plugins, pricing, signatures
 from usage.app import build_app as build_usage_app
 
+from socket_test_helpers import run_usage_job
+
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 TODAY = date.fromisoformat(db.local_day(NOW.isoformat()))
 PRICES = pricing.DEFAULT_PRICES
@@ -229,7 +231,7 @@ def usage(conn, paths):
 
 def test_mining_stores_proposals_and_keeps_a_decision(conn, usage):
     finishes(conn, ["improvement", "hotfix", "feature"])
-    result = usage.post("/v1/jobs/usage.mine_automation", json={"job_id": "j1"}).json()["result"]
+    result = run_usage_job(usage, "usage.mine_automation", "j1")["result"]
     listed = {row["name"]: row for row in usage.get("/v1/plugin_proposals").json()}
     assert result["plugin_proposals"] == len(listed) and "finish-branch" in listed
     finish = listed["finish-branch"]
@@ -239,7 +241,7 @@ def test_mining_stores_proposals_and_keeps_a_decision(conn, usage):
     assert "finish-branch" not in [row["name"] for row in usage.get("/v1/plugin_proposals").json()]
     conn.execute("DELETE FROM tool_calls")
     conn.commit()
-    usage.post("/v1/jobs/usage.mine_automation", json={"job_id": "j2"})
+    run_usage_job(usage, "usage.mine_automation", "j2")
     assert [(p["name"], p["state"]) for p in usage.get("/v1/plugin_proposals", params={"state": "all"}).json()] == [
         ("finish-branch", "dismissed")]  # the open ones no longer found are dropped, the decided one is kept
 

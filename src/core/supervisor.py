@@ -16,8 +16,9 @@ Every outage is an incident of kind "crash" (REQ-000000400, REQ-000000401). It l
 check that finds a pillar down, or the first failure systemd logged for its unit (`core.journal`),
 until the pillar answers again or is marked faulted, and its incident is filed then, with all of it:
 the unit's state and the probe's error at each check, what each relaunch did, systemd's lines for the
-run that failed and what its process logged last. An outage in which no process failed is filed too:
-a pillar shown crashed while a redeploy was stopping it is explained, not left a mystery (2026-10-05).
+run that failed and what its process logged last. An outage in which no process failed is filed too,
+unless Core only found the unit being stopped or started: a deliberate stop or redeploy is no incident
+(2026-12-02; until then each one filed a PillarUnavailable that said "no process failed").
 """
 
 from __future__ import annotations
@@ -348,8 +349,19 @@ class Supervisor:
     def _file(self, name: str, *, faulted_after: int | None = None) -> None:
         """The pillar answers again, or was just marked faulted: its outage, if one is open, ends."""
         outage = self._outages.pop(name, None)
-        if outage is not None:
-            self._send(name, outage, faulted_after=faulted_after)
+        if outage is None:
+            return
+        if faulted_after is None and self._deliberate(outage):
+            return
+        self._send(name, outage, faulted_after=faulted_after)
+
+    @staticmethod
+    def _deliberate(outage: _Outage) -> bool:
+        """No process failed and Core only ever found the unit being stopped or started (a redeploy, a stop):
+        nothing went wrong, so it is no incident (REQ-000000401, amended 2026-12-02 after such outages filed
+        PillarUnavailable incidents that said so themselves)."""
+        return (not outage.failures and not outage.hung and any(s in _TRANSITIONS for s in outage.states)
+                and "failed" not in outage.states)
 
     def _send(self, name: str, outage: _Outage, *, faulted_after: int | None = None) -> None:
         ended = self.clock()

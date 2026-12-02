@@ -11,6 +11,8 @@ from common.paths import Paths
 from usage import db, intake, results, transcripts
 from usage.app import build_app
 
+from socket_test_helpers import run_usage_job
+
 
 # --- REQ-000000358: Each tool call's outcome is read from its result ---
 
@@ -103,11 +105,11 @@ def test_stored_transcripts_are_read_again_once_when_the_parser_learns_something
     conn.commit()
     client = TestClient(build_app(conn, paths, projects=lambda: [], agent_usage=lambda since: [], emit=lambda *a: None,
                                   outcome_sources=lambda names: {}, transcripts_root=root))
-    first = client.post("/v1/jobs/usage.ingest_transcripts", json={"job_id": "j1"}).json()["result"]
+    first = run_usage_job(client, "usage.ingest_transcripts", "j1")["result"]
     assert first["files_read"] == 1
     row = conn.execute("SELECT outcome, tests_failed FROM tool_calls WHERE id = 't1'").fetchone()
     assert (row["outcome"], row["tests_failed"]) == ("failed", 1)
-    assert client.post("/v1/jobs/usage.ingest_transcripts", json={"job_id": "j2"}).json()["result"]["files_read"] == 0
+    assert run_usage_job(client, "usage.ingest_transcripts", "j2")["result"]["files_read"] == 0
     summary = client.get("/v1/call_outcomes", params={"signature": "Bash(pytest"}).json()
     assert summary == [{"signature": "Bash(pytest)", "ok": 0, "failed": 1, "held": 0, "running": 0, "cancelled": 0, "unknown": 0,
                         "tests_passed": 2, "tests_failed": 1}]

@@ -176,7 +176,7 @@ Part of little-workshop's requirements register; conventions and the other parts
 
 | ID | Description | Status |
 | --- | --- | --- |
-| REQ-000000402 | **A dispatch that times out is an incident.** If a pillar takes a Job's dispatch request and does not answer within the dispatch timeout of the Job's type, then the Orchestration pillar shall record an incident of kind "unexpected behaviour" naming the Job type, the pillar and the timeout and warning that the requeued Job may run twice, at most once an hour for each Job type and pillar. | draft |
+| REQ-000000402 | **A dispatch that times out is an incident.** If a pillar takes a Job's dispatch request and does not answer within the dispatch timeout of the Job's type, then the Orchestration pillar shall record an incident of kind "unexpected behaviour" naming the Job, its type, the pillar and the timeout and warning that the requeued Job may run twice, only at that Job's first timed-out dispatch and at most once an hour for each Job type and pillar. | draft |
 | REQ-000000403 | **A dispatch Orchestration never finished is settled when it starts.** When the Orchestration pillar starts, the Orchestration pillar shall fail each Job still running whose dispatch its previous process never finished with a reason saying that its outcome is unknown, fail the Jobs that depend on it and record one incident of kind "unexpected behaviour" listing them, and shall leave a Job that its pillar accepted to that pillar. | draft |
 | REQ-000000406 | **A pillar redeploy is never dispatched twice.** The Orchestration pillar shall allow a deployment.redeploy_pillar dispatch up to 1800 seconds to answer so that a redeploy waiting behind the redeploys queued before it in Deployment & Servers is never requeued and run a second time. | draft |
 | REQ-000000407 | **A dispatch the pillar dropped is settled at once.** If a pillar drops a Job's dispatch request without answering, then the Orchestration pillar shall fail the Job with a reason saying that whether the pillar did it is unknown and record an incident of kind "unexpected behaviour" naming the Job, instead of leaving it running until the six-hour timeout. | draft |
@@ -192,3 +192,10 @@ Part of little-workshop's requirements register; conventions and the other parts
 | ID | Description | Status |
 | --- | --- | --- |
 | REQ-000000525 | **An idempotent Job cut off by an Orchestration restart runs again.** When Orchestration starts and finds a Job whose dispatch the previous process never finished, if the Job's type is idempotent (policy.check_project, policy.check_all, requirements.analyze_conflicts, usage.analyze: each only records a verdict or an analysis), then Orchestration shall requeue it with a run row saying why, leaving the Jobs that depend on it waiting, instead of failing it; a Job of any other type shall still be failed with its dependants and reported as before. | draft |
+
+## Incident noise: timed-out dispatches and deliberate stops (2026-12-02)
+
+| ID | Description | Status |
+| --- | --- | --- |
+| REQ-000000732 | **Every Job type that runs past the default dispatch timeout has its own ceiling.** The Orchestration pillar shall allow a usage.mine_automation and a usage.ingest_transcripts dispatch 60 seconds, a deployment.stop dispatch 600 seconds and a version.branch_audit dispatch 180 seconds to answer, so that none of them is requeued while its pillar is still doing it. | draft |
+| REQ-000000733 | **A Job whose dispatch keeps timing out is failed.** If a Job's dispatch times out for the third time, then the Orchestration pillar shall fail the Job instead of requeuing it with a reason saying that the pillar may still be doing it, fail the Jobs that depend on it and record one incident of kind "unexpected behaviour" naming the Job and how many times it timed out. | draft |

@@ -17,6 +17,17 @@ from pathlib import Path
 _BASE_URL = "http://pillar"
 
 
+def run_usage_job(client, job_type: str, job_id: str = "j") -> dict:
+    """A Usage & Efficiency Job that answers `accepted` and runs on its own thread (usage.mine_automation,
+    usage.ingest_transcripts), run to its end: what it reported to Orchestration, in a synchronous Job's shape."""
+    answer = client.post(f"/v1/jobs/{job_type}", json={"job_id": job_id}).json()
+    assert answer == {"outcome": "accepted", "result": {"dispatched": True}}
+    for thread in list(client.app.state.background_threads):
+        thread.join(60)
+    outcome = client.app.state.background_outcomes[job_id]
+    return {"outcome": "succeeded" if outcome["succeeded"] else "failed", "result": outcome["result"], "error": outcome["error"]}
+
+
 def patch_socket_apps(monkeypatch, client_module, apps: dict) -> None:
     """`apps` maps a `Path` (as returned by `paths.socket_path(...)` /
     `paths.core_socket_path`) to the FastAPI `app` object that should

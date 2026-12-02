@@ -232,8 +232,10 @@ summary (`total`, `done`, `current`, `attention`).
   held its stop until systemd killed it 90 seconds later.
 - **A pillar that took a Job and never answered** (2026-10-05):
   - A dispatch the pillar took but did not answer within the Job type's ceiling is still requeued, with
-    an error saying it may run twice, and is an incident (`DispatchTimeout`, kind unexpected), at most
-    once an hour per Job type and pillar (REQ-000000402). A dispatch the pillar never took (refused,
+    an error saying it may run twice, and is an incident (`DispatchTimeout`, kind unexpected), at the
+    Job's first timeout only and at most once an hour per Job type and pillar (REQ-000000402). Its third
+    timed-out dispatch fails the Job and its dependants instead (`DispatchTimeoutFailed`, REQ-000000733;
+    2026-12-02: one usage.mine_automation Job was requeued for 3.5 days and filed 74 incidents). A dispatch the pillar never took (refused,
     socket missing) is requeued as before, no incident.
   - A dispatch the pillar took and then dropped, closing the connection unanswered because it stopped
     (a stop cuts the requests still running after a minute) or crashed mid-way, fails its Job at once

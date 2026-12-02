@@ -646,15 +646,16 @@ stop that ends in SIGKILL. Where incidents come from now:
   probe's error at each check and what each relaunch did, and then files one incident with all of it
   and the journal's lines: `PillarCrashed`, `PillarKilled`, `PillarTimedOut`, `PillarOutOfMemory`,
   `PillarCrashLoop` or `PillarHung` by systemd's result, `PillarFaulted` for a pillar Core gave up on, and
-  `PillarUnavailable` for an outage in which no process failed (a pillar caught while a redeploy was
-  stopping it, which the incident says). The detail ends with what the process logged last in that run,
+  `PillarUnavailable` for an outage in which no process failed (a unit found not running); an outage in
+  which Core only found the unit being stopped or started (a redeploy, a stop) is no incident
+  (2026-12-02). The detail ends with what the process logged last in that run,
   its access log left out. `PillarHung` is also an outage in which Core stopped and restarted a unit that
   had run for two minutes without answering (REQ-000000408).
 - **Version Control & Release**: a Job it had accepted that a restart cut part-way, failed at its next
   start (`InterruptedJob`, REQ-000000410).
 - **Orchestration**: a pillar that took a Job and did not answer within the Job type's dispatch timeout
-  (`DispatchTimeout`, kind unexpected, at most once an hour per Job type and pillar: the requeued Job may
-  run twice), a pillar that dropped a Job's request unanswered (`DispatchDropped`, REQ-000000407), and
+  (`DispatchTimeout`, kind unexpected, at a Job's first timeout only and at most once an hour per Job type
+  and pillar: the requeued Job may run twice; `DispatchTimeoutFailed` when its third timeout fails it), a pillar that dropped a Job's request unanswered (`DispatchDropped`, REQ-000000407), and
   the Jobs a restart of Orchestration left half-dispatched, failed at its start (`InterruptedDispatch`).
 
 ## Claude peek: following a running session (2026-10-04)

@@ -65,6 +65,57 @@ def test_a_dispatch_the_pillar_took_but_never_answered_is_an_incident_once_an_ho
     assert len(reported) == 2 and later.id in reported[1][1]["context"]
 
 
+def test_a_job_is_reported_at_its_first_timeout_only(monkeypatch, tmp_path, conn, reported):
+    monkeypatch.setattr(dispatch, "client_for_socket", client_raising(httpx.ReadTimeout))
+    clock = [1000.0]
+    monkeypatch.setattr(dispatch, "_clock", lambda: clock[0])
+    job = Job(type="usage.analyze", target_pillar="usage")
+    db.insert_job(conn, job)
+
+    dispatch.dispatch_job(conn, job, lambda pillar: tmp_path / f"{pillar}.sock", timeout=20.0)
+    clock[0] += 3601  # an hour later the same Job times out again: not a second incident (2026-11-23: 74 of them)
+    job = db.get_job(conn, job.id)
+    assert job.status == JobStatus.QUEUED
+    dispatch.dispatch_job(conn, job, lambda pillar: tmp_path / f"{pillar}.sock", timeout=20.0)
+
+    assert [kw["title"] for _target, kw in reported] == ["DispatchTimeout"]
+
+
+# --- REQ-000000733: A Job whose dispatch keeps timing out is failed ---
+
+
+def test_a_job_whose_dispatch_times_out_three_times_is_failed_and_reported_once(monkeypatch, tmp_path, conn, reported):
+    monkeypatch.setattr(dispatch, "client_for_socket", client_raising(httpx.ReadTimeout))
+    lookup = lambda pillar: tmp_path / f"{pillar}.sock"  # noqa: E731
+    job = Job(type="usage.analyze", target_pillar="usage")
+    db.insert_job(conn, job)
+    dependant = Job(type="noop", target_pillar="reference", depends_on=[job.id])
+    db.insert_job(conn, dependant)
+
+    statuses = []
+    for _ in range(dispatch.MAX_TIMED_OUT_DISPATCHES):
+        job = dispatch.dispatch_job(conn, db.get_job(conn, job.id), lookup, timeout=20.0)
+        statuses.append(job.status)
+
+    assert statuses == [JobStatus.QUEUED, JobStatus.QUEUED, JobStatus.FAILED]
+    stored = db.get_job(conn, job.id)
+    assert stored.status == JobStatus.FAILED and "3 times in a row" in stored.error and "may still be doing it" in stored.error
+    assert db.get_job(conn, dependant.id).status == JobStatus.FAILED  # nothing waits for it
+    assert [kw["title"] for _target, kw in reported] == ["DispatchTimeout", "DispatchTimeoutFailed"]
+    failed = reported[1][1]
+    assert job.id in failed["context"] and "3 times" in failed["message"] and "usage.analyze" in failed["message"]
+
+
+# --- REQ-000000732: Every Job type that runs past the default dispatch timeout has its own ceiling ---
+
+
+def test_the_job_types_that_timed_out_at_the_default_have_a_ceiling():
+    for job_type in ("usage.mine_automation", "usage.ingest_transcripts", "deployment.stop", "version.branch_audit"):
+        assert dispatch.dispatch_timeout_for(job_type) > dispatch.DEFAULT_DISPATCH_TIMEOUT_SECONDS
+    # deployment.stop may wait behind a deploy (300s) for Deployment & Servers' lock before it stops anything.
+    assert dispatch.dispatch_timeout_for("deployment.stop") > dispatch.dispatch_timeout_for("deployment.deploy")
+
+
 @pytest.mark.parametrize("exc_type", [httpx.ConnectError, httpx.ConnectTimeout])
 def test_a_pillar_that_never_took_the_request_is_no_incident(monkeypatch, tmp_path, conn, reported, exc_type):
     monkeypatch.setattr(dispatch, "client_for_socket", client_raising(exc_type))

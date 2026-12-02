@@ -472,9 +472,10 @@ Incidents list. Core files one incident of kind "crash" per outage, when
 the pillar answers again or is marked faulted, saying what happened and
 why: what systemd logged for the run that ended (a crash, a kill, a stop
 that overran its timeout) and what Core saw at each check, including an
-outage in which no process failed, such as a pillar a redeploy was
-stopping. A process that cannot be reached is a fact worth recording
-even when there is nothing to fix.
+outage in which no process failed and the unit was not being stopped or
+started (one found not running). An outage that was only a deliberate
+stop or redeploy is no incident (2026-12-02: each one filed a
+`PillarUnavailable` that said itself that nothing had failed).
 
 ### Cross-pillar configuration change
 

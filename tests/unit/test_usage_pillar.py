@@ -20,6 +20,8 @@ from registry import claude_templates
 from usage import attribution, db, doctor, intake, pricing, profile, proxy, rollup, session_title, signatures, transcripts
 from usage.app import build_app
 
+from socket_test_helpers import run_usage_job
+
 SESSION = "7a3414cf-1311-4bc2-9381-9ad58a302746"
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 
@@ -197,13 +199,13 @@ def test_a_transcript_is_parsed_tolerantly(tmp_path):
 def test_the_backfill_job_counts_nothing_twice_and_fills_what_telemetry_left_out(client, conn, checkouts, tmp_path):
     _transcript(tmp_path / "claude-projects" / "-work" / "sess-t.jsonl", cwd=checkouts[0]["path"])
     client.post("/v1/logs", json=otlp(api_request("req_t1", session="sess-t", model="claude-fable-5-1", read=400000, write=1000, out=50)))
-    first = client.post("/v1/jobs/usage.ingest_transcripts", json={"job_id": "j1"}).json()
+    first = run_usage_job(client, "usage.ingest_transcripts", "j1")
     assert first["outcome"] == "succeeded" and first["result"]["files_read"] == 1 and first["result"]["requests"] == 0
     request = dict(conn.execute("SELECT * FROM requests").fetchone())
     assert request["source"] == "otel" and request["cache_write_1h_tokens"] == 1000  # the transcript added the 1-hour share
     assert db.get_session(conn, "sess-t")["project"] == "little-workshop"
 
-    second = client.post("/v1/jobs/usage.ingest_transcripts", json={"job_id": "j2"}).json()
+    second = run_usage_job(client, "usage.ingest_transcripts", "j2")
     assert second["result"]["files"] == 1 and second["result"]["files_read"] == 0  # unchanged file: not read again
     assert conn.execute("SELECT COUNT(*) FROM requests").fetchone()[0] == 1
 
@@ -727,6 +729,90 @@ def test_under_opt_in_the_backfill_reads_only_tagged_sessions_transcripts(client
     _opt_in(paths, ["little-meals"], (NOW - timedelta(days=1)).isoformat())
     client.post("/v1/hooks/SessionStart", json={"session_id": "sess-t", "transcript_path": str(root / "-work" / "sess-t.jsonl")},
                 headers={"x-claude-tune": "little-meals"})
-    result = client.post("/v1/jobs/usage.ingest_transcripts", json={"job_id": "j"}).json()["result"]
+    result = run_usage_job(client, "usage.ingest_transcripts")["result"]
     assert result["files"] == 1
     assert {row["request_id"] for row in conn.execute("SELECT request_id FROM requests")} == {"req_kept"}
+
+
+# --- REQ-000000731: The long Usage Jobs run in the background and never stall the pillar ---
+
+
+def _background_app(conn, paths, tmp_path, completed, **kwargs):
+    kwargs.setdefault("projects", lambda: [])
+    return build_app(conn, paths, runner=FakeRunner(), agent_usage=lambda since: [], emit=lambda *a: None,
+                     outcome_sources=lambda names: {}, transcripts_root=tmp_path / "claude-projects",
+                     complete_job=lambda job_id, **outcome: completed.append((job_id, outcome)), **kwargs)
+
+
+@pytest.mark.parametrize("job_type", ["usage.mine_automation", "usage.ingest_transcripts"])
+def test_a_long_job_answers_accepted_and_reports_its_outcome_to_orchestration(conn, paths, tmp_path, job_type):
+    completed = []
+    client = TestClient(_background_app(conn, paths, tmp_path, completed))
+
+    result = run_usage_job(client, job_type, "job-1")
+
+    assert result["outcome"] == "succeeded" and result["error"] is None
+    ((job_id, outcome),) = completed
+    assert job_id == "job-1" and outcome["succeeded"] is True and outcome["result"] == result["result"]
+    assert db.get_meta(conn, "background_jobs") == "{}"  # nothing left to run again after a restart
+
+
+def test_a_long_job_that_raises_is_reported_failed(conn, paths, tmp_path, monkeypatch):
+    from usage import mining
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("no transcripts")
+
+    monkeypatch.setattr(mining, "mine", broken)
+    completed = []
+    client = TestClient(_background_app(conn, paths, tmp_path, completed))
+
+    result = run_usage_job(client, "usage.mine_automation", "job-2")
+
+    assert result["outcome"] == "failed" and "no transcripts" in result["error"]
+    assert completed[0][1]["succeeded"] is False
+
+
+def test_a_long_job_cut_short_by_a_restart_runs_again_when_the_pillar_starts(conn, paths, tmp_path):
+    db.set_meta(conn, "background_jobs", json.dumps({"job-3": "usage.ingest_transcripts"}))
+    conn.commit()
+    completed = []
+    app = _background_app(conn, paths, tmp_path, completed)
+
+    assert app.state.resume_background_jobs() == ["job-3"]
+    for thread in app.state.background_threads:
+        thread.join(30)
+
+    assert [(job_id, outcome["succeeded"]) for job_id, outcome in completed] == [("job-3", True)]
+    assert db.get_meta(conn, "background_jobs") == "{}"
+
+
+def test_intake_waiting_for_the_lock_never_stalls_the_health_check(conn, paths, tmp_path):
+    import threading
+
+    entered, release = threading.Event(), threading.Event()
+
+    def slow_projects():  # asked with the pillar's lock held, like a long mining run
+        entered.set()
+        release.wait(10)
+        return []
+
+    app = _background_app(conn, paths, tmp_path, [], projects=slow_projects)
+    with TestClient(app) as client:  # one event loop for every request, as when served
+        holder = threading.Thread(target=lambda: client.post("/v1/jobs/usage.rollup", json={"job_id": "r"}))
+        holder.start()
+        assert entered.wait(5)
+        intake_post = threading.Thread(target=lambda: client.post("/v1/logs", json=otlp(api_request("req_wait"))))
+        intake_post.start()
+        time.sleep(0.2)  # the intake post is now waiting for the lock
+        answers = []
+        probe = threading.Thread(target=lambda: answers.append(client.get("/v1/health").json()))
+        probe.start()
+        probe.join(5)
+        try:
+            assert answers and answers[0]["ok"] is True and answers[0]["busy"] is True  # 2026-11-18: no answer, PillarHung
+        finally:
+            release.set()
+            holder.join(10)
+            intake_post.join(10)
+    assert conn.execute("SELECT COUNT(*) FROM requests WHERE request_id = 'req_wait'").fetchone()[0] == 1

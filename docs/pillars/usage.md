@@ -464,7 +464,10 @@ and budget per job type in `docs/pillars/agentic_development.md`, "Launch defaul
 
 ## Jobs
 
-All are code; none uses Claude.
+All are code; none uses Claude. `usage.ingest_transcripts` and `usage.mine_automation` answer `accepted` and
+run on their own thread, reporting their outcome to Orchestration; one cut short by a stop runs again when the
+pillar starts. Intake posts are stored on threads of their own, so one waiting for the lock never stalls the
+health check (REQ-000000731, 2026-12-02).
 
 | Job type | What it does |
 |---|---|

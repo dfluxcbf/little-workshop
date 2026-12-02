@@ -26,6 +26,8 @@ from requirements.models import Requirement, TestSuite
 from usage import counterfactual, db, mining, pricing, signatures
 from usage.app import build_app as build_usage_app
 
+from socket_test_helpers import run_usage_job
+
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
 TODAY = date.fromisoformat(db.local_day(NOW.isoformat()))
 PRICES = pricing.DEFAULT_PRICES
@@ -215,7 +217,7 @@ def usage(conn, paths):
 def test_mining_keeps_candidates_and_a_person_decides(usage, conn):
     for i in range(3):
         episode(conn, f"s{i}", "p1", [REDEPLOY])
-    result = usage.post("/v1/jobs/usage.mine_automation", json={"job_id": "j1"}).json()["result"]
+    result = run_usage_job(usage, "usage.mine_automation", "j1")["result"]
     assert result["candidates"] == 1 and result["by_class"] == {"deterministic": 1, "hybrid": 0, "heuristic": 0}
     assert result["calibration"]["bytes_per_token"] > 0  # the constants the estimates were made with
     (candidate,) = usage.get("/v1/candidates").json()

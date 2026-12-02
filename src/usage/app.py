@@ -8,10 +8,12 @@ and never fails a session; the **reads** the Dashboard, the MCP server and `lws`
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -44,6 +46,15 @@ STOP_INGEST_SECONDS = 300.0
 DUPLICATE_HOOK_SECONDS = 60.0
 AGENT_CURSOR = "agent_usage_since"
 METHOD_KEY = "estimate_method"
+# The long Jobs answer `accepted` and run in a background thread, calling Orchestration back when done
+# (REQ-000000731): a synchronous mine_automation outlasted the dispatch timeout, was requeued while still
+# holding the pillar's lock, and each rerun queued behind the last (2026-11-23, 74 DispatchTimeout incidents).
+# The Jobs still running are kept here, so a restart runs them again instead of leaving them `running`.
+BACKGROUND_JOB_TYPES = ("usage.mine_automation", "usage.ingest_transcripts")
+BACKGROUND_JOBS_KEY = "background_jobs"
+# Intake posts store on their own threads: one waiting for the lock must never block the event loop, which
+# would leave the health check unanswered while a long Job holds the lock (the 2026-11-18 PillarHung).
+INTAKE_THREADS = 4
 
 
 class JobRequest(BaseModel):
@@ -114,6 +125,19 @@ def create_orchestration_job(paths: Paths, template: dict) -> dict:
         raise RuntimeError(f"Orchestration did not take the job: {exc}") from exc
 
 
+def complete_orchestration_job(paths: Paths, job_id: str, *, succeeded: bool, result: dict | None, error: str | None) -> None:
+    """An accepted Job's outcome, reported to Orchestration; best effort (an unreachable Orchestration leaves the
+    Job to its running-Job timeout)."""
+    socket_path = resolve_pillar_socket(paths, "orchestration", timeout=5.0)
+    if socket_path is None:
+        return
+    try:
+        with client_for_socket(socket_path, timeout=10.0) as client:
+            client.post(f"/v1/jobs/{job_id}/complete", json={"succeeded": succeeded, "result": result, "error": error})
+    except (httpx.TransportError, OSError):
+        pass
+
+
 def _iso(value: str) -> datetime:
     """An ISO time as an aware datetime; an empty or unreadable one is the distant past."""
     try:
@@ -129,10 +153,16 @@ def build_app(
     outcome_sources: Callable[[list[str]], dict] | None = None,
     projects: Callable[[], list[dict] | None] | None = None, agent_usage: Callable[[str | None], list[dict] | None] | None = None,
     transcripts_root: Path | None = None, settings_path: Path | None = None,
+    complete_job: Callable[..., None] | None = None,
 ) -> FastAPI:
     app = FastAPI(title="little-workshop Usage & Efficiency")
     install_incident_reporting(app, paths, pillar="usage")
     lock = threading.RLock()
+    complete_job = complete_job or (lambda job_id, **outcome: complete_orchestration_job(paths, job_id, **outcome))
+    intake_pool = ThreadPoolExecutor(max_workers=INTAKE_THREADS, thread_name_prefix="usage-intake")
+
+    async def off_loop(work: Callable[..., Any], *args: Any) -> Any:
+        return await asyncio.get_running_loop().run_in_executor(intake_pool, work, *args)
     projects = projects or (lambda: fetch_projects(paths))
     agent_usage = agent_usage or (lambda since: fetch_agent_usage(paths, since))
     create_job = create_job or (lambda template: create_orchestration_job(paths, template))
@@ -236,7 +266,7 @@ def build_app(
 
     @app.post("/v1/logs")
     async def otlp_logs(request: Request) -> dict:
-        store(intake.parse_logs(await _json(request)))
+        await off_loop(store, intake.parse_logs(await _json(request)))
         return {}
 
     @app.post("/v1/metrics")
@@ -262,13 +292,17 @@ def build_app(
         parsed = intake.parse_hook(event, await _json(request), now=db.now_iso(), tune_project=request.headers.get(intake.TUNE_HEADER))
         if parsed is None:
             return {}
-        store({"sessions": [parsed["session"]]})
         session_id = parsed["event"]["session_id"]
-        with lock:
-            if not is_duplicate(session_id, event, parsed["event"]["data"], parsed["event"]["ts"]):
-                db.add_session_event(conn, session_id, parsed["event"]["ts"], event, parsed["event"]["data"])
-            conn.commit()
-            session = db.get_session(conn, session_id) or {}
+
+        def record() -> dict:
+            store({"sessions": [parsed["session"]]})
+            with lock:
+                if not is_duplicate(session_id, event, parsed["event"]["data"], parsed["event"]["ts"]):
+                    db.add_session_event(conn, session_id, parsed["event"]["ts"], event, parsed["event"]["data"])
+                conn.commit()
+                return db.get_session(conn, session_id) or {}
+
+        session = await off_loop(record)
         path = parsed["session"].get("transcript_path")
         # A Windows-native session names its transcript `C:\\Users\\...`; read it through /mnt/c.
         local = Path(to_wsl_path(path)) if path else None
@@ -290,12 +324,16 @@ def build_app(
         parsed = intake.parse_statusline(await _json(request), now=db.now_iso())
         if parsed is None:
             return {}
-        with lock:
-            db.add_plan_pressure(conn, parsed["ts"], parsed["session_id"], parsed["five_hour"], parsed["seven_day"])
-            conn.commit()
-        if parsed.get("session_id"):
-            store({"sessions": [{"id": parsed["session_id"], "seen": parsed["ts"], "cwd": parsed.get("cwd"),
-                                 "transcript_path": parsed.get("transcript_path")}]})
+
+        def record() -> None:
+            with lock:
+                db.add_plan_pressure(conn, parsed["ts"], parsed["session_id"], parsed["five_hour"], parsed["seven_day"])
+                conn.commit()
+            if parsed.get("session_id"):
+                store({"sessions": [{"id": parsed["session_id"], "seen": parsed["ts"], "cwd": parsed.get("cwd"),
+                                     "transcript_path": parsed.get("transcript_path")}]})
+
+        await off_loop(record)
         return {}
 
     # -- work the Jobs and the tick share ------------------------------------------
@@ -467,10 +505,65 @@ def build_app(
 
     # -- Jobs ----------------------------------------------------------------------
 
+    background_work: dict[str, Callable[[], dict]] = {
+        "usage.mine_automation": lambda: mine_automation(),
+        "usage.ingest_transcripts": lambda: {**ingest_transcripts(), **do_rollup()},
+    }
+    background_threads: list[threading.Thread] = []
+    background_outcomes: dict[str, dict] = {}  # job id -> what was reported to Orchestration, the last ones only
+    app.state.background_threads, app.state.background_outcomes = background_threads, background_outcomes
+
+    def recorded_background_jobs() -> dict[str, str]:
+        """{job_id: job_type} still running; call with `lock` held."""
+        try:
+            return dict(json.loads(db.get_meta(conn, BACKGROUND_JOBS_KEY) or "{}"))
+        except ValueError:
+            return {}
+
+    def run_in_background(job_id: str, job_type: str) -> dict:
+        """Answer `accepted` and do the Job on its own thread, reporting its outcome to Orchestration (REQ-000000731)."""
+        with lock:
+            running = recorded_background_jobs()
+            running[job_id] = job_type
+            db.set_meta(conn, BACKGROUND_JOBS_KEY, json.dumps(running))
+            conn.commit()
+
+        def worker() -> None:
+            try:
+                outcome = {"succeeded": True, "result": background_work[job_type](), "error": None}
+            except Exception as exc:  # noqa: BLE001 - whatever went wrong is the Job's failure, not the pillar's
+                outcome = {"succeeded": False, "result": None, "error": f"{job_type} failed: {exc}"}
+            with lock:
+                running = recorded_background_jobs()
+                running.pop(job_id, None)
+                db.set_meta(conn, BACKGROUND_JOBS_KEY, json.dumps(running))
+                conn.commit()
+                background_outcomes[job_id] = outcome
+                while len(background_outcomes) > 20:
+                    background_outcomes.pop(next(iter(background_outcomes)))
+            complete_job(job_id, **outcome)
+
+        thread = threading.Thread(target=worker, name=f"usage-job-{job_id}", daemon=True)
+        background_threads[:] = [t for t in background_threads if t.is_alive()]
+        background_threads.append(thread)
+        thread.start()
+        return {"outcome": "accepted", "result": {"dispatched": True}}
+
+    def resume_background_jobs() -> list[str]:
+        """Startup: a long Job the last process accepted and never finished runs again (each one only recomputes
+        what it records), so Orchestration is not left waiting for it until its running-Job timeout."""
+        with lock:
+            cut = recorded_background_jobs()
+        for job_id, job_type in cut.items():
+            if job_type in background_work:
+                run_in_background(job_id, job_type)
+        return list(cut)
+
+    app.state.resume_background_jobs = resume_background_jobs
+
     @app.post("/v1/jobs/usage.ingest_transcripts")
     def job_ingest_transcripts(request: JobRequest) -> dict:
-        result = ingest_transcripts()
-        return {"outcome": "succeeded", "result": {**result, **do_rollup()}}
+        return run_in_background(request.job_id, "usage.ingest_transcripts")
 
     @app.post("/v1/jobs/usage.rollup")
     def job_rollup(request: JobRequest) -> dict:
@@ -540,7 +633,7 @@ def build_app(
 
     @app.post("/v1/jobs/usage.mine_automation")
     def job_mine_automation(request: JobRequest) -> dict:
-        return {"outcome": "succeeded", "result": mine_automation()}
+        return run_in_background(request.job_id, "usage.mine_automation")
 
     @app.post("/v1/jobs/usage.automate")
     def job_automate(request: JobRequest) -> dict:

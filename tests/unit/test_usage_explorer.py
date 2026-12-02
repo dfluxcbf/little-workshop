@@ -13,6 +13,8 @@ from common.paths import Paths
 from usage import db, explorer, transcripts
 from usage.app import build_app
 
+from socket_test_helpers import run_usage_job
+
 D1, D2, D3 = "2026-10-02", "2026-10-03", "2026-10-04"
 
 
@@ -75,14 +77,14 @@ def test_ingesting_stores_them_once_and_removing_a_project_drops_them(tmp_path, 
     _transcript(root / "-work" / "s1.jsonl")
     client = TestClient(build_app(conn, paths, projects=lambda: [], agent_usage=lambda since: [], emit=lambda *a: None,
                                   outcome_sources=lambda names: {}, transcripts_root=root))
-    client.post("/v1/jobs/usage.ingest_transcripts", json={"job_id": "j1"})
+    run_usage_job(client, "usage.ingest_transcripts", "j1")
     stored = conn.execute("SELECT kind, name, value, data_json FROM transcript_events WHERE id = 'sy2'").fetchone()
     assert (stored["kind"], stored["name"], stored["value"]) == ("compaction", "auto", 148_000)
     assert json.loads(stored["data_json"]) == {"pre_tokens": 168_000, "post_tokens": 20_000}
     assert conn.execute("SELECT thinking_tokens, effort FROM requests WHERE request_id = 'r1'").fetchone()[:] == (200, "xhigh")
     # The file is read again only when it changes or the parser learns something: nothing doubles either way.
     conn.execute("DELETE FROM meta")
-    client.post("/v1/jobs/usage.ingest_transcripts", json={"job_id": "j2"})
+    run_usage_job(client, "usage.ingest_transcripts", "j2")
     assert conn.execute("SELECT COUNT(*) FROM transcript_events").fetchone()[0] == 6
     db.set_attribution(conn, "s1", "little-meals", "interactive")
     db.purge_project(conn, "little-meals")

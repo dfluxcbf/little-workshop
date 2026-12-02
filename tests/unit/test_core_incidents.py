@@ -200,30 +200,40 @@ def test_the_journal_is_read_from_where_it_stopped_and_tells_the_whole_run(tmp_p
 # --- REQ-000000401: A pillar shown crashed or faulted gets an incident that explains it ---
 
 
-def test_a_pillar_shown_crashed_while_a_redeploy_stopped_it_gets_one_incident_once_it_answers(paths):
+def test_a_pillar_a_redeploy_stopped_and_started_is_no_incident(paths):
     supervisor, systemd, journal, clock, reported, health = make(paths, "dashboard")
     unit = "little-workshop-dashboard.service"
     systemd.states[unit] = "ActiveState=deactivating\nSubState=stop-sigterm\nInvocationID=2484849abc\nLoadState=loaded\n"
     systemd.refuse_start[unit] = f"Failed to start transient service unit: Unit {unit} was already loaded or has a fragment file."
-    journal.lines["2484849abc"] = ["19:49:24 INFO:     Shutting down", "19:49:24 INFO:     Waiting for connections to close. (CTRL+C to force quit)"]
 
     supervisor.reconcile_once()  # caught mid-stop
-    assert supervisor.registry.get("dashboard").status == PillarStatus.CRASHED and reported == []  # the outage is still open
+    assert supervisor.registry.get("dashboard").status == PillarStatus.CRASHED and reported == []
 
     clock.now += timedelta(seconds=58)
     systemd.active[unit] = True
     health["dashboard"] = healthy()
     supervisor.reconcile_once()
-    supervisor.reconcile_once()  # still healthy: nothing more
+    supervisor.reconcile_once()
+
+    # A deliberate stop, no process failed: nothing went wrong (2026-12-02: these filed PillarUnavailable incidents).
+    assert reported == [] and "dashboard" not in supervisor._outages
+    assert supervisor.registry.get("dashboard").status == PillarStatus.HEALTHY
+    assert not any(call[0] == "systemd-run" for call in systemd.calls)  # never raced the redeploy
+
+
+def test_a_pillar_found_not_running_without_a_failure_still_gets_one_incident_once_it_answers(paths):
+    supervisor, systemd, journal, clock, reported, health = make(paths, "dashboard")
+    unit = "little-workshop-dashboard.service"
+    systemd.states[unit] = "ActiveState=inactive\nSubState=dead\nInvocationID=2484849abc\nLoadState=loaded\n"
+    journal.lines["2484849abc"] = ["19:49:24 INFO:     Shutting down"]
+    health["dashboard"] = healthy()  # answers once Core relaunched it
+
+    supervisor.reconcile_once()
 
     ((_target, kw),) = reported
     assert kw["kind"] == "crash" and kw["pillar"] == "dashboard" and kw["title"] == "PillarUnavailable"
-    assert kw["message"] == ("the dashboard pillar did not answer Core's health check for 58 s: its unit was being stopped "
-                             "(a redeploy or a stop was under way); no process failed")
-    detail = kw["detail"]
-    assert "unit deactivating/stop-sigterm" in detail and "not relaunched: it is being started or stopped" in detail
-    assert "answering again" in detail and "Waiting for connections to close" in detail
-    assert not any(call[0] == "systemd-run" for call in systemd.calls)  # never raced the redeploy
+    assert kw["message"].endswith("its unit was not running; no process failed")
+    assert "unit inactive/dead; relaunched; answering" in kw["detail"] and "Shutting down" in kw["detail"]
 
 
 def test_a_pillar_marked_faulted_is_filed_at_once(paths):

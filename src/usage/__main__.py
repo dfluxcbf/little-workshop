@@ -20,6 +20,7 @@ def main() -> None:
     # The loopback port Claude Code posts to; without it the pillar still serves its socket.
     proxy.ensure_proxy(paths)
     threading.Thread(target=run_tick_forever, args=(app, threading.Event()), daemon=True).start()
+    app.state.resume_background_jobs()  # long Jobs cut short by the last stop run again
 
     serving.serve(app, paths.socket_path("usage"))
 

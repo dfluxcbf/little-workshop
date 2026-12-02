@@ -139,6 +139,15 @@ JOB_TYPE_TIMEOUTS: dict[str, float] = {
     "project.import": 1260.0,
     "agent.query": 1830.0,
     "requirements.semantic_conflicts": 930.0,
+    # 2026-12-02 finding (REQ-000000732), the OQ-14 class once more. usage.mine_automation and
+    # usage.ingest_transcripts now answer 'accepted' and call back (REQ-000000731): a margin like
+    # agent.confirm_incident's. deployment.stop waits for Deployment & Servers' lock (a deploy holds it up to
+    # 300s), then a systemd stop (90s), a process stop and a port-free wait. version.branch_audit fetches
+    # from origin before it reads the branches.
+    "usage.mine_automation": 60.0,
+    "usage.ingest_transcripts": 60.0,
+    "deployment.stop": 600.0,
+    "version.branch_audit": 180.0,
 }
 
 
@@ -171,9 +180,13 @@ _dispatching: dict[str, threading.Event] = {}
 _dispatching_lock = threading.Lock()
 
 # A pillar that took a Job's request and did not answer within the Job type's ceiling may still be doing
-# it, and the requeued Job runs again (REQ-000000402). Each (Job type, pillar) is an incident at most
-# once an hour, however many of its Jobs time out together.
+# it, and the requeued Job runs again (REQ-000000402). A Job is reported at its first timeout only, and each
+# (Job type, pillar) at most once an hour, however many of its Jobs time out together. A Job whose dispatch
+# timed out this many times is failed instead of requeued (REQ-000000733): one requeued for 3.5 days
+# (2026-11-23) filed an incident every hour and kept rerunning behind its own still-running attempts.
 TIMEOUT_REPORT_INTERVAL_SECONDS = 3600.0
+MAX_TIMED_OUT_DISPATCHES = 3
+TIMED_OUT_PREFIX = "target pillar did not answer within"
 _timeouts_reported: dict[tuple[str, str], float] = {}
 _clock = time.monotonic
 
@@ -274,8 +287,9 @@ def dispatch_job(
             if isinstance(exc, (httpx.ReadTimeout, httpx.WriteTimeout)):
                 # It took the request: requeued all the same, but it may still be doing it.
                 took_it = True
-                error = f"target pillar did not answer within {timeout:g}s and may still be doing it; requeued, so it may run twice"
+                error = f"{TIMED_OUT_PREFIX} {timeout:g}s and may still be doing it; requeued, so it may run twice"
 
+        timeouts = 0
         with guard:
             if lock is not None:
                 current = get_job(conn, job.id)
@@ -283,6 +297,13 @@ def dispatch_job(
                     # Settled while the call was in flight (a `stop`, or an
                     # accepted Job's own completion callback) — that wins.
                     return current
+            if took_it:
+                timeouts = 1 + sum(1 for run in list_job_runs(conn, job.id) if (run.get("detail") or "").startswith(TIMED_OUT_PREFIX))
+                if timeouts >= MAX_TIMED_OUT_DISPATCHES:
+                    status, error = JobStatus.FAILED, (
+                        f"{TIMED_OUT_PREFIX} {timeout:g}s {timeouts} times in a row, so it was failed instead of requeued "
+                        "again; the pillar may still be doing it"
+                    )
             job.status, job.error = status, error
             if status == JobStatus.SUCCEEDED:
                 job.result = result
@@ -294,7 +315,11 @@ def dispatch_job(
                 conn, job.id, outcome=job.status.value, detail=job.error,
                 started_at=started_at, finished_at=datetime.now(timezone.utc),
             )
-        if took_it:
+        if took_it and status == JobStatus.FAILED:
+            with guard:
+                cascade_dependency_failures(conn)
+            _report_timed_out_job_failed(job, timeout, timeouts, socket_lookup)
+        elif took_it and timeouts == 1:
             _report_dispatch_timeout(job, timeout, socket_lookup)
         if dropped:
             report_problem(
@@ -328,7 +353,21 @@ def _report_dispatch_timeout(job: Job, timeout: float, socket_lookup: SocketLook
                 f"ceiling in JOB_TYPE_TIMEOUTS (orchestration/dispatch.py), or have the pillar answer 'accepted' and call back",
         detail=f"job {job.id}\ntype {job.type}\nproject {job.project_id}\ntarget pillar {job.target_pillar}\n"
                f"dispatch timeout {timeout:g}s\ncreated {job.created_at.isoformat()} by {job.created_by}\n"
-               f"(other {job.type} Jobs timing out within the hour are not reported again)",
+               f"(this Job's later timeouts and other {job.type} Jobs timing out within the hour are not reported again; "
+               f"after {MAX_TIMED_OUT_DISPATCHES} timeouts the Job is failed)",
+    )
+
+
+def _report_timed_out_job_failed(job: Job, timeout: float, timeouts: int, socket_lookup: SocketLookup) -> None:
+    """Once per Job: it timed out too often and was failed (REQ-000000733)."""
+    report_problem(
+        socket_lookup("agent"), pillar="orchestration", context=f"job {job.id}", kind=KIND_UNEXPECTED, title="DispatchTimeoutFailed",
+        message=f"{job.type} on {job.project_id or 'no project'} was sent to the {job.target_pillar} pillar {timeouts} times and "
+                f"it never answered within {timeout:g}s, so the Job was failed instead of requeued again; the pillar may still be "
+                f"doing it. Give {job.type} a longer ceiling in JOB_TYPE_TIMEOUTS (orchestration/dispatch.py), or have the "
+                "pillar answer 'accepted' and call back",
+        detail=f"job {job.id}\ntype {job.type}\nproject {job.project_id}\ntarget pillar {job.target_pillar}\n"
+               f"dispatch timeout {timeout:g}s\ntimed-out dispatches {timeouts}\ncreated {job.created_at.isoformat()} by {job.created_by}",
     )
 
 
