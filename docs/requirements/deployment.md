@@ -107,3 +107,9 @@ Part of little-workshop's requirements register; conventions and the other parts
 | ID | Description | Status |
 | --- | --- | --- |
 | REQ-000000521 | **A deploy's health probe confirms or rolls back on its own.** Where a project's deployment manifest has a `[server.health]` table (`url` or `port`, `timeout_seconds`, `interval_seconds`), when a deploy has launched the server, the Deployment & Servers pillar shall probe it (an HTTP GET answered below 400, or a port accepting a connection, from WSL also for a Windows-hosted server) until it is healthy or the timeout passes; healthy, it shall confirm a pending deploy, or record the deploy as the confirmed baseline when the server is not confirm-gated; unhealthy, it shall roll back at once to the confirmed deploy through the confirm gate's rollback and fail the deploy Job saying so, or, with no confirmed deploy, fail it saying there is nothing to roll back to. Without `[server.health]` the deploy shall behave as before. | draft |
+
+## Windows server supervision (2026-12-02)
+
+| ID | Description | Status |
+| --- | --- | --- |
+| REQ-000000734 | **The Windows server supervisor reads its state in its own thread.** While the Deployment & Servers pillar runs, the Deployment & Servers pillar shall read the cached server states for each pass of its Windows server supervisor through a connection opened in the thread that makes the pass, so that every pass checks each Windows-hosted server's tracked process and relaunches a dead one. | draft |

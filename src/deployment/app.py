@@ -24,6 +24,7 @@ from common.paths import Paths
 from common.pillar_socket import resolve_pillar_socket
 from common.uds_client import client_for_socket
 from common.incident import install_incident_reporting
+from common.loop_failures import LoopFailures
 from common.projectfiles import ProjectFilesClient
 from common.registry_client import ProjectResolutionError, resolve_project_path
 from deployment import db, gitutil, worktrees
@@ -115,14 +116,16 @@ def build_app(
     db_row = conn.execute("PRAGMA database_list").fetchone()
     db_file = db_row[2] if db_row else ""
 
+    # Restart-on-failure for a Windows-hosted server (no systemd unit to delegate that to). Each tick reads
+    # through its own short-lived read-only connection, opened in the supervisor's thread, so it never
+    # contends with `lock` for longer than one project's relaunch (same reasoning as `read()` below). Until
+    # 2026-12-02 one connection opened here, on the main thread, failed every tick (REQ-000000734).
+    supervisor = WindowsServerSupervisor(
+        paths, flow, conn, _load_manifest, lock, connect=(lambda: db.open_reader(db_file)) if db_file else None,
+        failures=LoopFailures(paths, pillar="deployment", loop="Windows server supervisor"),
+    )
+    app.state.windows_supervisor = supervisor
     if start_windows_supervisor:
-        # Restart-on-failure for a Windows-hosted server (no systemd unit to delegate that to) — a
-        # dedicated read-only connection, since the supervisor's own thread must never contend with
-        # `lock` for longer than one project's relaunch (same reasoning as `read()` above).
-        supervisor_conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True) if db_file else conn
-        if db_file:
-            supervisor_conn.row_factory = conn.row_factory
-        supervisor = WindowsServerSupervisor(paths, flow, supervisor_conn, _load_manifest, lock)
         threading.Thread(target=supervisor.run_forever, daemon=True, name="deployment-windows-supervisor").start()
 
     def read(fn, *args, **kwargs):
@@ -136,7 +139,7 @@ def build_app(
         if not db_file:
             with lock:
                 return fn(conn, *args, **kwargs)
-        reader = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+        reader = db.open_reader(db_file)
         reader.row_factory = conn.row_factory
         try:
             return fn(reader, *args, **kwargs)

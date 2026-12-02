@@ -10,6 +10,7 @@ import threading
 import time
 
 from common import serving
+from common.loop_failures import LoopFailures
 from common.manifest import load_manifest
 from common.paths import Paths
 from core.app import build_app
@@ -27,8 +28,11 @@ def main() -> None:
     stop_event = threading.Event()
 
     def reconcile_loop() -> None:
+        # Until 2026-12-02 one exception here ended supervision for good; now the next round retries, and
+        # rounds that keep failing are an incident (REQ-000000735).
+        failures = LoopFailures(paths, pillar="core", loop="pillar reconcile loop")
         while not stop_event.wait(manifest.crash_relaunch_interval_seconds):
-            supervisor.reconcile_once()
+            failures.run_round(supervisor.reconcile_once)
 
     thread = threading.Thread(target=reconcile_loop, daemon=True)
     thread.start()

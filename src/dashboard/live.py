@@ -25,6 +25,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable
 
+from common.loop_failures import LoopFailures
 from common.paths import Paths
 from dashboard import client
 
@@ -233,11 +234,10 @@ class Watchers:
                 self.hub.publish("statistics")
 
     def watch_versions(self, stop: threading.Event) -> None:
+        # A failed round must not end the loop; one that keeps failing is an incident (REQ-000000735).
+        failures = LoopFailures(self.paths, pillar="dashboard", loop="live version watcher")
         while not stop.wait(VERSION_SECONDS):
-            try:
-                self.check_versions_once()
-            except Exception:  # noqa: BLE001 - as above
-                pass
+            failures.run_round(self.check_versions_once)
 
     def check_peeks_once(self) -> None:
         """For each transcript a page watches: send what was added since the last look, and once more
@@ -264,11 +264,9 @@ class Watchers:
             self._peeks[job_id] = {"next": peek.get("next", before), "running": running}
 
     def watch_peeks(self, stop: threading.Event) -> None:
+        failures = LoopFailures(self.paths, pillar="dashboard", loop="live transcript watcher")
         while not stop.wait(PEEK_SECONDS):
-            try:
-                self.check_peeks_once()
-            except Exception:  # noqa: BLE001 - as above
-                pass
+            failures.run_round(self.check_peeks_once)
 
     def loops(self) -> list[Callable[[threading.Event], None]]:
         return [self.watch_orchestration, self.watch_versions, self.watch_peeks]

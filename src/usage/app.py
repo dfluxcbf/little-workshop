@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from common import events, serving
 from common.incident import install_incident_reporting
+from common.loop_failures import LoopFailures
 from common.paths import Paths
 from common.pillar_socket import resolve_pillar_socket
 from common.shell import CommandRunner, DEFAULT_RUNNER
@@ -864,9 +865,9 @@ def build_app(
     return app
 
 
-def run_tick_forever(app: FastAPI, stop: threading.Event, interval: float = TICK_SECONDS) -> None:
+def run_tick_forever(app: FastAPI, stop: threading.Event, interval: float = TICK_SECONDS, *,
+                     failures: LoopFailures | None = None) -> None:
+    """A failed round must not end the loop (the next one retries); one that keeps failing is an incident."""
+    failures = failures or LoopFailures(None, pillar="usage", loop="ten-minute rollup tick")
     while not stop.wait(interval):
-        try:
-            app.state.tick()
-        except Exception:  # noqa: BLE001 - a failed round must not end the loop; the next one retries
-            pass
+        failures.run_round(app.state.tick)

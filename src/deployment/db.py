@@ -67,6 +67,15 @@ def connect(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def open_reader(db_file: str) -> sqlite3.Connection:
+    """A short-lived read-only connection (WAL) for one read in the calling thread: open it in the thread
+    that uses it, and close it after. A connection opened in one thread and used in another raises
+    sqlite3.ProgrammingError (2026-11-30 to 12-02: the Windows server supervisor failed every tick that way)."""
+    reader = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+    reader.row_factory = sqlite3.Row
+    return reader
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 

@@ -9,6 +9,7 @@ from datetime import date, datetime, timezone
 from fastapi import APIRouter, Form, Request
 from fastapi.responses import HTMLResponse, Response
 
+from common.loop_failures import LoopFailures
 from dashboard import client, deletions
 from dashboard.app import DATA_PURGE_JOBS, ORCHESTRATION_PURGE, _back, _try
 
@@ -58,11 +59,10 @@ def build_router(ctx) -> APIRouter:
         return True, "", None
 
     def _retry_deletions(stop: threading.Event) -> None:
+        # A failed round must not end the loop (the next one retries); one that keeps failing is an incident.
+        failures = LoopFailures(paths, pillar="dashboard", loop="project deletion retry")
         while not stop.wait(deletions.RETRY_SECONDS):
-            try:
-                deletions.retry_all(paths, _run_purge_step, datetime.now(timezone.utc))
-            except Exception:  # noqa: BLE001 - a failed round must not end the loop; the next one retries
-                pass
+            failures.run_round(lambda: deletions.retry_all(paths, _run_purge_step, datetime.now(timezone.utc)))
 
     background.append(_retry_deletions)
 

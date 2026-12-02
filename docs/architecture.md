@@ -382,7 +382,10 @@ machine's real Windows.
   and runs from there; the newest two stay (REQ-000000515). Its PID file records the PID, the process's start
   time and the folder, so a PID Windows reused reads as dead. The manifest `command` is PowerShell.
   `WindowsServerSupervisor` polls the tracked process and relaunches a dead one from its folder — standing in
-  for `Restart=on-failure`.
+  for `Restart=on-failure`. Each pass reads the server states through a read-only connection it opens in its
+  own thread (REQ-000000734; until 2026-12-02 a connection made on the main thread failed every pass). Like
+  every pillar's background loop, a pass that keeps failing is one incident (`common/loop_failures.py`,
+  REQ-000000735).
 - **Requirements** (`src/requirements/testrun.py`): a Windows-hosted Unity project's `run_tests` runs
   `tools/run-unity-tests` in the checkout itself (its `Library/` reused), refuses while the editor has the
   project open, and records the JUnit report (REQ-000000516).

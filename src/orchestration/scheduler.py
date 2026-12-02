@@ -17,6 +17,7 @@ from contextlib import nullcontext
 from datetime import datetime
 
 from common import origin
+from common.loop_failures import LoopFailures
 from orchestration import db
 from orchestration.dispatch import SocketLookup, dispatch_ready_jobs, expire_attention_steps, expire_stuck_jobs
 from orchestration.models import Job, ScheduledTask, ScheduledTaskState, ScheduleKind
@@ -195,6 +196,10 @@ class SchedulerThread:
         self._interval_seconds = interval_seconds
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
+        # A round that keeps failing is an incident (REQ-000000735); each part of the tick is counted apart.
+        agent = lambda: socket_lookup("agent")  # noqa: E731
+        self._failures = {name: LoopFailures(agent, pillar="orchestration", loop=f"scheduler {name}")
+                          for name in ("tick", "queue pump", "stuck-job sweep")}
 
     def start(self) -> None:
         with self._lock if self._lock is not None else nullcontext():
@@ -205,22 +210,20 @@ class SchedulerThread:
     def _run(self) -> None:
         self._expire_stuck_jobs()
         while not self._stop_event.wait(self._interval_seconds):
-            tick_once(self._conn, self._socket_lookup, lock=self._lock)
+            # Until 2026-12-02 an exception here ended the scheduler thread for good.
+            self._failures["tick"].run_round(lambda: tick_once(self._conn, self._socket_lookup, lock=self._lock))
             # A pump on every tick: a Job held for plan pressure, or one a trigger queued, starts
-            # without waiting for some other request to pump.
-            try:
-                dispatch_ready_jobs(self._conn, self._socket_lookup, lock=self._lock)
-            except Exception:  # never let a failed pump take the tick loop down with it
-                logger.exception("pumping ready jobs failed")
+            # without waiting for some other request to pump. A failed pump never takes the loop down.
+            self._failures["queue pump"].run_round(lambda: dispatch_ready_jobs(self._conn, self._socket_lookup, lock=self._lock))
             self._expire_stuck_jobs()
 
     def _expire_stuck_jobs(self) -> None:
         """The running-Job timeout (dispatch.RUNNING_JOB_TIMEOUT) — at start, then every tick."""
-        try:
+        def sweep() -> None:
             expire_stuck_jobs(self._conn, self._socket_lookup, lock=self._lock)
             expire_attention_steps(self._conn, self._socket_lookup, lock=self._lock)
-        except Exception:  # never let the sweep take the tick loop down with it
-            logger.exception("expiring stuck jobs failed")
+
+        self._failures["stuck-job sweep"].run_round(sweep)  # never takes the tick loop down with it
 
     def stop(self) -> None:
         self._stop_event.set()
